@@ -6,7 +6,7 @@
 
 const http = require('http');
 const path = require('path');
-const { execSync, exec, spawn } = require('child_process');
+const { execSync, execFileSync, exec, spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -260,6 +260,38 @@ function shell(cmd, timeout = 30000) {
   return execSync(cmd, { timeout, stdio: 'pipe' }).toString().trim();
 }
 
+// --- security helpers (tests extract this block) ---
+const ENV_KEY_RE = /^[A-Z][A-Z0-9_]*$/;
+const DOMAIN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
+
+function safeEqual(provided, expected) {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(String(provided));
+  const b = Buffer.from(String(expected));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function setEnvLine(env, key, value) {
+  if (!ENV_KEY_RE.test(key)) throw new Error(`Invalid env key: ${key}`);
+  const line = `${key}=${value}`;
+  if (/[\r\n\0]/.test(line)) throw new Error(`Invalid value for ${key}`);
+  const regex = new RegExp(`^#?\\s*${key}=.*$`, 'm');
+  return regex.test(env) ? env.replace(regex, () => line) : env.trim() + `\n${line}\n`;
+}
+
+function isValidEnvSetting(key, value) {
+  if (key === 'DOMAIN') return DOMAIN_RE.test(value);
+  if (key === 'CADDY_TLS') return value === '' || value === 'tls internal';
+  return true;
+}
+
+function splitCliArgs(command) {
+  if (/[\r\n\0]/.test(command)) return null;
+  const argv = command.trim().split(' ');
+  return argv.every(Boolean) ? argv : null;
+}
+// --- end security helpers ---
+
 // --- Env file helpers ---
 function readEnvFile() {
   return fs.readFileSync(ENV_FILE, 'utf8');
@@ -276,17 +308,11 @@ function getEnvValue(key) {
 }
 
 function setEnvValue(key, value) {
-  let env = readEnvFile();
-  const regex = new RegExp(`^#?\\s*${key}=.*$`, 'm');
-  if (regex.test(env)) {
-    env = env.replace(regex, `${key}=${value}`);
-  } else {
-    env = env.trim() + `\n${key}=${value}\n`;
-  }
-  writeEnvFile(env.trim() + '\n');
+  writeEnvFile(setEnvLine(readEnvFile(), key, value).trim() + '\n');
 }
 
 function removeEnvValue(key) {
+  if (!ENV_KEY_RE.test(key)) throw new Error(`Invalid env key: ${key}`);
   let env = readEnvFile();
   env = env.replace(new RegExp(`^#?\\s*${key}=.*\n?`, 'm'), '');
   writeEnvFile(env.trim() + '\n');
@@ -651,8 +677,8 @@ function resolveProvider(name) { return PROVIDER_ALIASES[name] || name; }
 // Helper: test API key via Bearer auth + GET /models endpoint
 function testBearerModels(url, apiKey) {
   try {
-    const r = shell(`curl -s -o /dev/null -w '%{http_code}' '${url}' \
-      -H 'Authorization: Bearer ${apiKey.replace(/'/g, "'\\''")}' `, 15000);
+    const r = execFileSync('curl', ['-s', '-o', '/dev/null', '-w', '%{http_code}', url,
+      '-H', `Authorization: Bearer ${apiKey}`], { timeout: 15000, stdio: 'pipe' }).toString().trim();
     return r === '200';
   } catch { return false; }
 }
@@ -674,11 +700,11 @@ const PROVIDERS = {
     ],
     testFn: (apiKey) => {
       try {
-        const r = shell(`curl -s -o /dev/null -w '%{http_code}' -X POST https://api.anthropic.com/v1/messages \
-          -H 'x-api-key: ${apiKey.replace(/'/g, "'\\''")}' \
-          -H 'anthropic-version: 2023-06-01' \
-          -H 'content-type: application/json' \
-          -d '{"model":"claude-sonnet-4-20250514","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}'`, 15000);
+        const r = execFileSync('curl', ['-s', '-o', '/dev/null', '-w', '%{http_code}', '-X', 'POST', 'https://api.anthropic.com/v1/messages',
+          '-H', `x-api-key: ${apiKey}`,
+          '-H', 'anthropic-version: 2023-06-01',
+          '-H', 'content-type: application/json',
+          '-d', '{"model":"claude-sonnet-4-20250514","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}'], { timeout: 15000, stdio: 'pipe' }).toString().trim();
         return r === '200';
       } catch { return false; }
     }
@@ -739,8 +765,8 @@ const PROVIDERS = {
     ],
     testFn: (apiKey) => {
       try {
-        const r = shell(`curl -s -o /dev/null -w '%{http_code}' \
-          "https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey.replace(/'/g, "'\\''")}"`, 15000);
+        const r = execFileSync('curl', ['-s', '-o', '/dev/null', '-w', '%{http_code}',
+          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`], { timeout: 15000, stdio: 'pipe' }).toString().trim();
         return r === '200';
       } catch { return false; }
     }
@@ -871,10 +897,10 @@ const PROVIDERS = {
     configTemplate: `${TEMPLATES_DIR}/zhipu.json`,
     testFn: (apiKey) => {
       try {
-        const r = shell(`curl -s -o /dev/null -w '%{http_code}' -X POST https://open.bigmodel.cn/api/paas/v4/chat/completions \
-          -H 'Authorization: Bearer ${apiKey.replace(/'/g, "'\\''")}' \
-          -H 'Content-Type: application/json' \
-          -d '{"model":"glm-4.5-flash","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}'`, 15000);
+        const r = execFileSync('curl', ['-s', '-o', '/dev/null', '-w', '%{http_code}', '-X', 'POST', 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
+          '-H', `Authorization: Bearer ${apiKey}`,
+          '-H', 'Content-Type: application/json',
+          '-d', '{"model":"glm-4.5-flash","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}'], { timeout: 15000, stdio: 'pipe' }).toString().trim();
         return r === '200';
       } catch { return false; }
     }
@@ -1425,6 +1451,10 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host}`);
     const token = url.searchParams.get('token') || '';
     if (!token) return json(res, 400, { ok: false, error: 'Missing token parameter' });
+    if (!safeEqual(token, getEnvValue('OPENCLAW_GATEWAY_TOKEN'))) {
+      recordFailedAuth(ip);
+      return json(res, 403, { ok: false, error: 'Invalid token' });
+    }
     _devicePollUntil = Date.now() + 60 * 1000;
     if (!_devicePollTimer) startDevicePoll();
     const rawDomain = (getEnvValue('DOMAIN') || '').trim();
@@ -1538,8 +1568,15 @@ const server = http.createServer(async (req, res) => {
         return json(res, 503, { ok: false, error: 'Login not configured. Ask admin to create credentials via API.' });
       }
 
-      if (username !== storedUser || !verifyPassword(password, storedPass)) {
+      const userKey = `user:${username}`;
+      if (!isWhitelisted(ip) && isBlocked(userKey)) {
+        return json(res, 429, { ok: false, error: 'Too many failed attempts. Blocked for 15 minutes.' });
+      }
+      // Always hash so response time does not reveal whether the username matched
+      const passwordOk = verifyPassword(password, storedPass);
+      if (username !== storedUser || !passwordOk) {
         recordFailedAuth(ip);
+        recordFailedAuth(userKey);
         return json(res, 401, { ok: false, error: 'Invalid username or password' });
       }
 
@@ -1659,7 +1696,7 @@ const server = http.createServer(async (req, res) => {
       let dnsStatus = null;
       if (domain && !/^\d+\.\d+\.\d+\.\d+$/.test(domain)) {
         try {
-          const out = shell(`curl -sf "https://1.1.1.1/dns-query?name=${domain}&type=A" -H "accept: application/dns-json" 2>/dev/null`, 10000);
+          const out = execFileSync('curl', ['-sf', `https://1.1.1.1/dns-query?name=${encodeURIComponent(domain)}&type=A`, '-H', 'accept: application/dns-json'], { timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
           const matches = out.match(/"data":\s*"(\d+\.\d+\.\d+\.\d+)"/g) || [];
           const resolvedIPs = matches.map(m => m.match(/(\d+\.\d+\.\d+\.\d+)/)[1]);
           if (resolvedIPs.includes(serverIP)) {
@@ -1748,7 +1785,7 @@ const server = http.createServer(async (req, res) => {
       const email = (body.email || '').trim();
 
       if (!domain) return json(res, 400, { ok: false, error: 'Missing domain' });
-      if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domain)) {
+      if (!DOMAIN_RE.test(domain)) {
         return json(res, 400, { ok: false, error: 'Invalid domain format' });
       }
 
@@ -1756,7 +1793,7 @@ const server = http.createServer(async (req, res) => {
       const serverIP = getServerIP();
       let resolvedIPs = [];
       try {
-        const out = shell(`curl -sf "https://1.1.1.1/dns-query?name=${domain}&type=A" -H "accept: application/dns-json" 2>/dev/null`, 10000);
+        const out = execFileSync('curl', ['-sf', `https://1.1.1.1/dns-query?name=${encodeURIComponent(domain)}&type=A`, '-H', 'accept: application/dns-json'], { timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
         const matches = (out || '').match(/"data":\s*"(\d+\.\d+\.\d+\.\d+)"/g) || [];
         resolvedIPs = matches.map(m => m.match(/(\d+\.\d+\.\d+\.\d+)/)[1]);
       } catch {}
@@ -2760,6 +2797,9 @@ const server = http.createServer(async (req, res) => {
       if (body.value === undefined || body.value === null) {
         return json(res, 400, { ok: false, error: 'Missing value' });
       }
+      if (!isValidEnvSetting(key, String(body.value))) {
+        return json(res, 400, { ok: false, error: `Invalid value for ${key}` });
+      }
 
       setEnvValue(key, body.value);
 
@@ -2786,6 +2826,9 @@ const server = http.createServer(async (req, res) => {
   if ((m = route(req, 'DELETE', '/api/env/:key'))) {
     try {
       const key = m.params.key;
+      if (!ENV_KEY_RE.test(key)) {
+        return json(res, 400, { ok: false, error: 'Invalid env key format. Use UPPER_SNAKE_CASE.' });
+      }
       const protectedKeys = ['OPENCLAW_GATEWAY_TOKEN', 'OPENCLAW_MGMT_API_KEY', 'OPENCLAW_VERSION', 'OPENCLAW_GATEWAY_PORT'];
       if (protectedKeys.includes(key)) {
         return json(res, 403, { ok: false, error: 'Cannot remove protected environment variable' });
@@ -2847,7 +2890,10 @@ const server = http.createServer(async (req, res) => {
         return json(res, 400, { ok: false, error: 'Command contains disallowed characters' });
       }
 
-      const output = openclawExec(command, 60000);
+      const argv = splitCliArgs(command);
+      if (!argv) return json(res, 400, { ok: false, error: 'Command contains disallowed characters' });
+
+      const output = execFileSync(OPENCLAW_BIN, argv, { timeout: 60000, stdio: 'pipe', env: { ...process.env, HOME: COMPOSE_DIR } }).toString().trim();
       return json(res, 200, { ok: true, output });
     } catch (e) {
       const stderr = e.stderr ? e.stderr.toString() : '';
