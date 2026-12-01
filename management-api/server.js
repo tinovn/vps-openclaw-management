@@ -140,19 +140,25 @@ const authAttempts = {};
 
 // IP Whitelist — these IPs/CIDRs bypass auth rate limiting
 // Supports single IPs and CIDR ranges (IPv4 + IPv6)
+// Only Tino servers are exempt. No loopback: requests proxied by Caddy (/login, /api/auth/*) arrive from 127.0.0.1.
 const ALLOWED_IPS = [
-  '127.0.0.1',
-  '::1',
-  '103.130.216.0/23',     // tinohost subnet (covers 103.130.216.0 - 103.130.217.255)
-  '103.241.42.0/24',
-  '2405:2840:0:216::/64', // tinohost IPv6 subnet
+  '103.130.216.5',        // tino.vn (site gọi thẳng agent)
+  '103.130.217.10',       // HostBill
 ];
 
 // =============================================================================
 // Helpers
 // =============================================================================
+// IP của người gọi: địa chỉ socket. Yêu cầu tới từ loopback là do Caddy chuyển tiếp — Caddy (không cấu hình trusted_proxies)
+// ghi đè X-Forwarded-For bằng IP thật của client, nên lấy giá trị cuối của header đó. Kết nối thẳng từ ngoài vào cổng 9998
+// không bao giờ dùng header (người gọi tự đặt được).
 function getClientIP(req) {
-  return req.socket.remoteAddress.replace('::ffff:', '');
+  const socketIp = (req.socket.remoteAddress || '').replace('::ffff:', '');
+  if (socketIp === '127.0.0.1' || socketIp === '::1') {
+    const fwd = String(req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean).pop();
+    if (fwd) return fwd.replace('::ffff:', '');
+  }
+  return socketIp;
 }
 
 // CIDR matching (IPv4 + IPv6 via BigInt)
